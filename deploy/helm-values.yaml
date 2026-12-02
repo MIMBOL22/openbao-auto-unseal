@@ -1,0 +1,85 @@
+# Sample Helm values for openbao/openbao (chart >= 0.6) using the
+# openbao-plugin-kms-yc auto-unseal plugin on Yandex Cloud.
+#
+# Adjust image repositories/tags, the KMS key ID and the Secret name.
+# The plugin binary is installed into a shared emptyDir by an init container,
+# so no custom OpenBao image is required.
+
+server:
+  image:
+    repository: openbao/openbao
+    tag: "2.7.1"
+
+  # Environment inherited by both OpenBao and the plugin process. Keeping the
+  # key ID and credentials path here makes `-health-check` exec probes work.
+  extraEnvironmentVars:
+    YC_KMS_KEY_ID: "abj0123456789abcdefg"
+    YC_SA_KEY_FILE: "/openbao/userconfig/yc-kms/sa-key.json"
+    YC_KMS_ENDPOINT: "https://kms.yandex"
+
+  ha:
+    enabled: true
+    replicas: 3
+    raft:
+      enabled: true
+      config: |
+        ui = true
+        plugin_directory = "/openbao/plugins"
+
+        listener "tcp" {
+          address         = "[::]:8200"
+          cluster_address = "[::]:8201"
+          tls_disable     = 1
+        }
+
+        storage "raft" {
+          path = "/openbao/data"
+        }
+
+        service_registration "kubernetes" {}
+
+        plugin "kms" "yc" {
+          command = "openbao-plugin-kms-yc"
+        }
+
+        seal "yc" {
+          key_id           = "abj0123456789abcdefg"
+          credentials_file = "/openbao/userconfig/yc-kms/sa-key.json"
+          endpoint         = "https://kms.yandex"
+        }
+
+  volumes:
+    - name: plugins
+      emptyDir: {}
+    - name: yc-kms-sa
+      secret:
+        secretName: openbao-yc-kms-sa
+        defaultMode: 0400
+
+  volumeMounts:
+    - name: plugins
+      mountPath: /openbao/plugins
+    - name: yc-kms-sa
+      mountPath: /openbao/userconfig/yc-kms
+      readOnly: true
+
+  extraInitContainers:
+    - name: install-yc-kms-plugin
+      image: registry.example.com/mptech/openbao-plugin-kms-yc:v0.1.0
+      command: ["/openbao-plugin-kms-yc", "-install", "/openbao/plugins"]
+      volumeMounts:
+        - name: plugins
+          mountPath: /openbao/plugins
+
+  # Optional: probe the plugin's own KMS roundtrip instead of relying only on
+  # OpenBao's internal seal health check. Every probe performs two KMS calls.
+  livenessProbe:
+    enabled: true
+    execCommand:
+      - /openbao/plugins/openbao-plugin-kms-yc
+      - -health-check
+      - -timeout=10s
+    initialDelaySeconds: 60
+    periodSeconds: 300
+    timeoutSeconds: 15
+    failureThreshold: 3
